@@ -4,6 +4,20 @@ All notable changes to the VYNL core backend service are documented in this file
 
 ---
 
+## [2026-12-02 23:18]
+
+### [Category: Dev] — Cross-Subdomain Auth Cookie Sharing for Coolify Deployment
+What changed:
+- Added optional `COOKIE_DOMAIN: Optional[str] = None` setting in `app/config.py`.
+- Added `_cookie_domain()` helper in `app/api/auth.py` to derive a shared parent cookie domain (e.g. `.vynl.maharsh.me`) when `BASE_URL` is a subdomain of `FRONTEND_URL` (overridable via `COOKIE_DOMAIN`, and `None` on `localhost`).
+- Updated `_set_auth_cookies` and `POST /v1/auth/logout` in `app/api/auth.py` to pass `domain=_cookie_domain()` when setting and deleting `access_token`, `refresh_token`, and `csrf_token`.
+- Unit tests: 16/16 backend pytest tests passing (`tests/test_backend.py`, `tests/test_lyrics.py`).
+
+Why:
+- Fixes Google OAuth login leaving users logged out in production when `vynl-backend` (`backend.vynl.maharsh.me`) sets host-only cookies during `/api/v1/auth/google/callback` while `VYNL-FRONTEND` (`vynl.maharsh.me`) proxies `/v1/*` requests on the apex/frontend origin.
+
+---
+
 ## [2026-10-14 00:36]
 
 ### [Category: Dev] — Title Noise Artist Stripping & Guest Authentication Support

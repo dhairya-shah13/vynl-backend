@@ -29,9 +29,9 @@ All backend routers are mounted dual-path under both `/v1` and `/api/v1`:
 
 ### Auth & User Profile
 - `GET /v1/auth/me`: User session verification.
-- `GET /v1/auth/google/start`: OAuth initiation.
-- `GET /v1/auth/google/callback?code=dev_mock_code`: Development mock login setting session cookies.
-- `POST /v1/auth/logout`: Clears session cookies.
+- `GET /v1/auth/google/start`: OAuth initiation (redirects to `f"{BASE_URL}/api/v1/auth/google/callback"`).
+- `GET /v1/auth/google/callback?code=dev_mock_code`: Development mock login setting session cookies (in production, `_cookie_domain()` shares cookies across `FRONTEND_URL` and `BASE_URL` subdomains or uses `COOKIE_DOMAIN`).
+- `POST /v1/auth/logout`: Clears session cookies (matching `_cookie_domain()`).
 
 ### Lyrics Proxy
 - `GET /v1/lyrics?title=&artist=&album=&duration=&track_id=`: Queries LRCLIB (`GET /get` with `GET /search` fallback), strips title noise and embedded artist suffixes, enforces English Latin-script check (>15% non-Latin rejected), and returns `{ "status": "synced" | "plain" | "none", "synced_lines": [...], "plain_lines": [...], "is_instrumental": bool }`. Supports authenticated sessions with fallback for unauthenticated guest listening (`get_current_user_or_guest`). Dual-mounted on `/v1` and `/api/v1`.
