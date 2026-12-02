@@ -6,6 +6,7 @@ class Settings(BaseSettings):
     BASE_URL: str = "http://localhost:8001"
     FRONTEND_URL: str = "http://localhost:5173"
     STREAMING_SERVICE_URL: str = "http://localhost:8000"
+    COOKIE_DOMAIN: Optional[str] = None
 
     MONGO_URI: str = "mongodb://localhost:27017"
     MONGO_DB: str = "vynl_backend"
