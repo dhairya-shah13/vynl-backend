@@ -25,6 +25,13 @@ async def get_current_user(request: Request) -> str:
     except jwt.PyJWTError:
         raise UnauthorizedException("Invalid or expired session token")
 
+async def get_current_user_or_guest(request: Request) -> Optional[str]:
+    """Return authenticated user_id if a valid token is present, otherwise None."""
+    try:
+        return await get_current_user(request)
+    except Exception:
+        return None
+
 async def get_current_user_profile(user_id: str = Depends(get_current_user), db=Depends(get_db)):
     if db is None:
         return None

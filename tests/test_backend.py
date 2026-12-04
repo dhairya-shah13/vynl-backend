@@ -109,3 +109,94 @@ async def test_playlist_creation_and_track_structure():
     success = await service.add_track("user-1", created["playlist_id"], "track-xyz", meta=meta)
     assert success is True
     assert mock_db.playlists.update_one.called
+
+
+@pytest.mark.anyio
+async def test_discover_recommendations_guest_and_signed_in():
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    catalog_docs = [
+        {
+            "track_id": "t-pop-1",
+            "apple_track_id": 1001,
+            "title": "Blinding Lights",
+            "artist": "The Weeknd",
+            "genre": "R&B/Soul",
+            "popularity_score": 0.95,
+            "artwork_url": "https://img/1.jpg",
+        },
+        {
+            "track_id": "t-pop-1-dup",
+            "apple_track_id": 1001,
+            "title": "Blinding Lights - The Weeknd -",
+            "artist": "The Weeknd",
+            "genre": "R&B/Soul",
+            "popularity_score": 0.90,
+            "artwork_url": "https://img/1.jpg",
+        },
+        {
+            "track_id": "t-rock-1",
+            "apple_track_id": 1002,
+            "title": "Thunderstruck",
+            "artist": "AC/DC",
+            "genre": "Rock",
+            "popularity_score": 0.85,
+            "artwork_url": "https://img/2.jpg",
+        },
+    ]
+
+    def _cursor(docs):
+        c = MagicMock()
+        c.sort = MagicMock(return_value=c)
+        c.limit = MagicMock(return_value=c)
+        c.to_list = AsyncMock(return_value=docs)
+        return c
+
+    mock_audio_db = MagicMock()
+    mock_audio_db.tracks.find = MagicMock(side_effect=lambda *a, **kw: _cursor(catalog_docs))
+
+    mock_db = MagicMock()
+    mock_db.user_profiles.find_one = AsyncMock(
+        return_value={
+            "user_id": "u-signed",
+            "genre_weights": {"rock": 0.9},
+            "top_artists": ["AC/DC"],
+        }
+    )
+    mock_db.listening_history.find = MagicMock(
+        return_value=_cursor([{"track_id": "t-pop-1"}])
+    )
+    mock_db.library.find = MagicMock(return_value=_cursor([]))
+    mock_db.playlists.find = MagicMock(return_value=_cursor([]))
+
+    engine = RecommendationEngine(mock_db, mock_audio_db)
+
+    # 1. Guest receives deduplicated popular songs
+    with patch.object(engine, "_fetch_streaming_discoveries", AsyncMock(return_value=[])):
+        guest_feed = await engine.get_discover_recommendations(None, limit=10)
+        assert guest_feed["mode"] == "popular"
+        titles = [t["title"] for t in guest_feed["recommendations"]]
+        assert "Blinding Lights" in titles
+        assert "Blinding Lights - The Weeknd -" not in titles
+        assert "Thunderstruck" in titles
+
+    # 2. Signed-in user receives personalized & novel picks + fresh discoveries
+    mock_live = [
+        {
+            "apple_track_id": 2001,
+            "apple_music_url": "https://music.apple.com/track/2001",
+            "title": "Back In Black",
+            "artist": "AC/DC",
+            "duration_ms": 255000,
+            "artwork_url": "https://img/3.jpg",
+            "genre": "Hard Rock",
+        }
+    ]
+    with patch.object(engine, "_fetch_streaming_discoveries", AsyncMock(return_value=mock_live)):
+        auth_feed = await engine.get_discover_recommendations("u-signed", limit=10)
+        assert auth_feed["mode"] == "personalized"
+        rec_titles = [t["title"] for t in auth_feed["recommendations"]]
+        assert "Back In Black" in rec_titles
+        assert "Thunderstruck" in rec_titles
+        # Recently heard track should rank behind unseen picks or be filtered
+        assert rec_titles.index("Thunderstruck") < rec_titles.index("Blinding Lights") if "Blinding Lights" in rec_titles else True
