@@ -81,6 +81,89 @@ def test_recommendation_diversification():
     assert len(results) == 3
 
 @pytest.mark.anyio
+async def test_library_and_likes_are_independent(monkeypatch):
+    from unittest.mock import AsyncMock, MagicMock
+    from app.services.library_service import LibraryService
+
+    monkeypatch.setattr("app.services.library_service.get_audio_db", lambda: None)
+    db = MagicMock()
+    db.library.update_one = AsyncMock()
+    db.library.delete_one = AsyncMock(return_value=MagicMock(deleted_count=1))
+    db.library.find_one = AsyncMock(return_value={"track_id": "old-save"})
+    db.likes.update_one = AsyncMock()
+    db.likes.delete_one = AsyncMock(return_value=MagicMock(deleted_count=1))
+    db.likes.find_one = AsyncMock(return_value=None)
+    service = LibraryService(db)
+
+    assert await service.is_in_library("u1", "old-save")
+    assert not await service.is_liked("u1", "old-save")
+    await service.add_to_library("u1", "new-save")
+    assert db.library.update_one.call_args.args[1]["$setOnInsert"]["track_id"] == "new-save"
+    db.likes.update_one.assert_not_called()
+    await service.like_track("u1", "old-save")
+    assert db.likes.update_one.call_args.args[1]["$setOnInsert"]["track_id"] == "old-save"
+    assert await service.unlike_track("u1", "old-save")
+    db.library.delete_one.assert_not_called()
+    db.user_profiles.update_one.assert_not_called()
+
+
+@pytest.mark.anyio
+async def test_recommendation_taste_uses_likes_not_library_or_playlists():
+    from unittest.mock import AsyncMock, MagicMock
+
+    db = MagicMock()
+    db.user_profiles.find_one = AsyncMock(return_value=None)
+    history = MagicMock()
+    history.sort.return_value.limit.return_value.to_list = AsyncMock(return_value=[])
+    db.listening_history.find.return_value = history
+    db.likes.find.return_value.to_list = AsyncMock(return_value=[{"track_id": "liked"}])
+    catalog = [
+        {"track_id": "liked", "genre": "rock", "artist": "Liked Artist"},
+        {"track_id": "old-save", "genre": "jazz", "artist": "Saved Artist"},
+    ]
+    context = await RecommendationEngine(db, None)._build_user_context("u1", catalog)
+    assert context["liked_track_ids"] == {"liked"}
+    assert context["profile"]["genre_weights"] == {"rock": 0.45}
+    assert context["profile"]["top_artists"] == ["Liked Artist"]
+    db.library.find.assert_not_called()
+    db.playlists.find.assert_not_called()
+
+
+@pytest.mark.anyio
+async def test_likes_api_and_saved_library_survive_unlike(monkeypatch):
+    from unittest.mock import AsyncMock, MagicMock
+    from httpx import ASGITransport, AsyncClient
+    from app.main import app
+    from app.dependencies import get_current_user, get_db
+
+    monkeypatch.setattr("app.services.library_service.get_audio_db", lambda: None)
+    db = MagicMock()
+    db.__getitem__.side_effect = lambda name: getattr(db, name)
+    db.likes.find.return_value.sort.return_value.limit.return_value.to_list = AsyncMock(
+        return_value=[{"user_id": "u1", "track_id": "liked", "added_at": "now"}]
+    )
+    db.likes.update_one = AsyncMock()
+    db.likes.delete_one = AsyncMock(return_value=MagicMock(deleted_count=1))
+    db.likes.find_one = AsyncMock(return_value=None)
+    db.library.find_one = AsyncMock(return_value={"user_id": "u1", "track_id": "old-save"})
+    app.dependency_overrides[get_current_user] = lambda: "u1"
+    app.dependency_overrides[get_db] = lambda: db
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            for prefix in ("/v1", "/api/v1"):
+                assert (await client.get(f"{prefix}/library/likes")).json()["tracks"][0]["track_id"] == "liked"
+                assert (await client.get(f"{prefix}/library/likes/check/old-save")).json()["liked"] is False
+                assert (await client.get(f"{prefix}/library/check/old-save")).json()["saved"] is True
+                assert (await client.post(f"{prefix}/library/likes", json={"track_id": "old-save"})).json()["status"] == "liked"
+                assert (await client.post(f"{prefix}/library/likes", json={"track_id": ""})).status_code == 422
+                assert (await client.delete(f"{prefix}/library/likes/old-save")).json()["status"] == "unliked"
+            db.library.delete_one.assert_not_called()
+    finally:
+        app.dependency_overrides.pop(get_current_user, None)
+        app.dependency_overrides.pop(get_db, None)
+
+
+@pytest.mark.anyio
 async def test_playlist_creation_and_track_structure():
     from unittest.mock import AsyncMock, MagicMock
     mock_db = MagicMock()
@@ -166,8 +249,7 @@ async def test_discover_recommendations_guest_and_signed_in():
     mock_db.listening_history.find = MagicMock(
         return_value=_cursor([{"track_id": "t-pop-1"}])
     )
-    mock_db.library.find = MagicMock(return_value=_cursor([]))
-    mock_db.playlists.find = MagicMock(return_value=_cursor([]))
+    mock_db.likes.find = MagicMock(return_value=_cursor([]))
 
     engine = RecommendationEngine(mock_db, mock_audio_db)
 

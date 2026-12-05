@@ -86,7 +86,7 @@ class RecommendationEngine:
     async def _build_user_context(
         self, user_id: str, catalog: List[Dict[str, Any]]
     ) -> Dict[str, Any]:
-        """Collects user taste signals from profile, library, playlists, and listening history."""
+        """Collects user taste signals from profile, likes, and listening history."""
         catalog_by_id = {
             (t.get("track_id") or t.get("id")): t
             for t in catalog
@@ -97,7 +97,6 @@ class RecommendationEngine:
         recent_track_ids = set()
         skipped_track_ids = set()
         liked_track_ids = set()
-        playlist_track_ids = set()
 
         inferred_genres: Dict[str, float] = {}
         inferred_artists: List[str] = []
@@ -132,9 +131,9 @@ class RecommendationEngine:
                     if a and a not in inferred_artists:
                         inferred_artists.append(a)
 
-            # Library likes
-            library_docs = await self.db.library.find({"user_id": user_id}).to_list(length=100)
-            for lib in library_docs:
+            # Explicit likes, not saved library entries, express recommendation preference.
+            like_docs = await self.db.likes.find({"user_id": user_id}).to_list(length=100)
+            for lib in like_docs:
                 tid = lib.get("track_id")
                 if not tid:
                     continue
@@ -146,21 +145,6 @@ class RecommendationEngine:
                     inferred_genres[g] = inferred_genres.get(g, 0.0) + 0.45
                 if a and a not in inferred_artists:
                     inferred_artists.append(a)
-
-            # Playlists
-            playlist_docs = await self.db.playlists.find({"user_id": user_id}).to_list(length=50)
-            for pl in playlist_docs:
-                for tr in pl.get("tracks", []):
-                    tid = tr.get("track_id") or tr.get("id")
-                    if tid:
-                        playlist_track_ids.add(tid)
-                    meta = catalog_by_id.get(tid) or tr
-                    g = (meta.get("genre") or "").lower().strip()
-                    a = (meta.get("artist") or "").strip()
-                    if g:
-                        inferred_genres[g] = inferred_genres.get(g, 0.0) + 0.25
-                    if a and a not in inferred_artists:
-                        inferred_artists.append(a)
 
         # Merge stored profile with inferred signals
         genre_weights = {
@@ -197,7 +181,6 @@ class RecommendationEngine:
             "recent_track_ids": recent_track_ids,
             "skipped_track_ids": skipped_track_ids,
             "liked_track_ids": liked_track_ids,
-            "playlist_track_ids": playlist_track_ids,
         }
 
     async def _fetch_streaming_discoveries(
@@ -250,7 +233,7 @@ class RecommendationEngine:
         ctx = await self._build_user_context(user_id, catalog)
         user_profile = ctx["profile"]
 
-        # Cold start fallback if user has no profile/library/history preferences yet
+        # Cold start fallback if user has no profile/likes/history preferences yet
         if not user_profile.get("genre_weights") and not user_profile.get("top_artists"):
             return await self.get_trending(limit)
 
@@ -263,7 +246,7 @@ class RecommendationEngine:
                 continue
 
             score = self.score_song(user_profile, song)
-            if track_id not in ctx["liked_track_ids"] and track_id not in ctx["playlist_track_ids"]:
+            if track_id not in ctx["liked_track_ids"]:
                 score += 0.1
             scored_items.append({"track": song, "score": score})
 
@@ -279,7 +262,7 @@ class RecommendationEngine:
         """
         Powers the Discover Music page:
         - Signed-in users: personalized, novel catalog picks + live iTunes discoveries
-          tailored to their taste profile, library, playlists, and listening history.
+          tailored to their taste profile, likes, and listening history.
         - Non-signed-in users: popular songs ranked from catalog + global hits.
         """
         catalog = await self._get_catalog()
@@ -312,7 +295,6 @@ class RecommendationEngine:
             ctx["recent_track_ids"]
             | ctx["skipped_track_ids"]
             | ctx["liked_track_ids"]
-            | ctx["playlist_track_ids"]
         )
         known_keys = set()
         for t in catalog:
