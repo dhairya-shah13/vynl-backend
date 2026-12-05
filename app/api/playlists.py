@@ -10,6 +10,11 @@ class CreatePlaylistRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=100)
     description: Optional[str] = ""
 
+class UpdatePlaylistRequest(BaseModel):
+    name: Optional[str] = Field(None, min_length=1, max_length=100)
+    description: Optional[str] = Field(None, max_length=500)
+    cover_url: Optional[str] = Field(None, max_length=600000)
+
 class AddTrackRequest(BaseModel):
     track_id: str
     title: Optional[str] = None
@@ -36,6 +41,26 @@ async def get_playlist_details(playlist_id: str, user_id: str = Depends(get_curr
     if not playlist:
         raise HTTPException(status_code=404, detail="Playlist not found")
     return playlist
+
+@router.patch("/{playlist_id}")
+async def update_playlist_metadata(
+    playlist_id: str,
+    req: UpdatePlaylistRequest,
+    user_id: str = Depends(get_current_user),
+    db=Depends(get_db)
+):
+    payload = req.model_dump(exclude_unset=True)
+    if "name" in payload and (not payload["name"] or not payload["name"].strip()):
+        raise HTTPException(status_code=400, detail="Playlist name cannot be empty")
+    if "cover_url" in payload and payload["cover_url"]:
+        cover = payload["cover_url"].strip()
+        if not (cover.startswith("data:image/") or cover.startswith("https://") or cover.startswith("http://")):
+            raise HTTPException(status_code=400, detail="Unsupported cover image format")
+    service = PlaylistService(db)
+    updated = await service.update_playlist(user_id, playlist_id, payload)
+    if not updated:
+        raise HTTPException(status_code=404, detail="Playlist not found")
+    return updated
 
 @router.delete("/{playlist_id}")
 async def delete_playlist_by_id(playlist_id: str, user_id: str = Depends(get_current_user), db=Depends(get_db)):

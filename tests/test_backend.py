@@ -200,3 +200,51 @@ async def test_discover_recommendations_guest_and_signed_in():
         assert "Thunderstruck" in rec_titles
         # Recently heard track should rank behind unseen picks or be filtered
         assert rec_titles.index("Thunderstruck") < rec_titles.index("Blinding Lights") if "Blinding Lights" in rec_titles else True
+
+
+@pytest.mark.anyio
+async def test_playlist_metadata_update():
+    from unittest.mock import AsyncMock, MagicMock
+    from app.services.playlist_service import PlaylistService
+
+    stored_doc = {
+        "playlist_id": "pl-edit-1",
+        "user_id": "user-1",
+        "name": "Old Name",
+        "description": "",
+        "cover_url": None,
+        "tracks": [],
+    }
+
+    mock_db = MagicMock()
+    mock_db.playlists = MagicMock()
+    mock_db.playlists.update_one = AsyncMock(return_value=MagicMock(matched_count=1))
+    mock_db.playlists.find_one = AsyncMock(
+        return_value={
+            **stored_doc,
+            "name": "Late Night Drives",
+            "description": "Chill synth",
+            "cover_url": "data:image/jpeg;base64,abc",
+        }
+    )
+
+    service = PlaylistService(mock_db)
+    service.audio_db = None
+
+    updated = await service.update_playlist(
+        "user-1",
+        "pl-edit-1",
+        {
+            "name": "  Late Night Drives  ",
+            "description": "  Chill synth ",
+            "cover_url": "data:image/jpeg;base64,abc",
+        },
+    )
+
+    assert updated is not None
+    assert updated["name"] == "Late Night Drives"
+    assert updated["description"] == "Chill synth"
+    assert updated["cover_url"] == "data:image/jpeg;base64,abc"
+    set_arg = mock_db.playlists.update_one.call_args[0][1]["$set"]
+    assert set_arg["name"] == "Late Night Drives"
+    assert set_arg["cover_url"] == "data:image/jpeg;base64,abc"
