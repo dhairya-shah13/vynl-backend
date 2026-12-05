@@ -43,6 +43,9 @@ async def google_auth_start(return_to: str = Query("/", description="Destination
 
 import httpx
 import uuid
+import logging
+
+logger = logging.getLogger(__name__)
 
 async def _exchange_or_mock_google_user(code: str) -> dict:
     if settings.GOOGLE_CLIENT_ID and settings.GOOGLE_CLIENT_SECRET and code != "dev_mock_code":
@@ -58,25 +61,34 @@ async def _exchange_or_mock_google_user(code: str) -> dict:
                         "grant_type": "authorization_code",
                     },
                 )
-                if token_res.status_code == 200:
-                    token_data = token_res.json()
-                    userinfo_res = await client.get(
-                        "https://www.googleapis.com/oauth2/v3/userinfo",
-                        headers={"Authorization": f"Bearer {token_data.get('access_token')}"},
-                    )
-                    if userinfo_res.status_code == 200:
-                        info = userinfo_res.json()
-                        return {
-                            "email": info.get("email"),
-                            "username": (info.get("email") or "user").split("@")[0],
-                            "display_name": info.get("name") or (info.get("email") or "User").split("@")[0],
-                            "avatar_url": info.get("picture"),
-                            "google_sub": info.get("sub"),
-                        }
-        except Exception:
-            pass  # Fall back to development mock if network error or test code
+                if token_res.status_code != 200:
+                    logger.error("Google token exchange failed: %s %s", token_res.status_code, token_res.text)
+                    raise HTTPException(status_code=400, detail=f"Google authentication failed: {token_res.text}")
 
-    # Fallback dev user
+                token_data = token_res.json()
+                userinfo_res = await client.get(
+                    "https://www.googleapis.com/oauth2/v3/userinfo",
+                    headers={"Authorization": f"Bearer {token_data.get('access_token')}"},
+                )
+                if userinfo_res.status_code != 200:
+                    logger.error("Google userinfo fetch failed: %s %s", userinfo_res.status_code, userinfo_res.text)
+                    raise HTTPException(status_code=400, detail="Failed to fetch Google user profile")
+
+                info = userinfo_res.json()
+                return {
+                    "email": info.get("email"),
+                    "username": (info.get("email") or "user").split("@")[0],
+                    "display_name": info.get("name") or (info.get("email") or "User").split("@")[0],
+                    "avatar_url": info.get("picture"),
+                    "google_sub": info.get("sub"),
+                }
+        except HTTPException:
+            raise
+        except Exception as e:
+            logger.error("Google auth request error: %s", e)
+            raise HTTPException(status_code=502, detail="Error communicating with Google OAuth")
+
+    # Local development fallback when Google credentials not supplied
     return {
         "email": "dev.user@vynl.app",
         "username": "vynldev",
@@ -85,13 +97,31 @@ async def _exchange_or_mock_google_user(code: str) -> dict:
         "google_sub": "dev-sub-12345",
     }
 
+def _cookie_domain() -> Optional[str]:
+    if settings.COOKIE_DOMAIN:
+        return settings.COOKIE_DOMAIN
+    base_host = urllib.parse.urlparse(settings.BASE_URL).hostname
+    front_host = urllib.parse.urlparse(settings.FRONTEND_URL).hostname
+    if (
+        base_host
+        and front_host
+        and base_host != front_host
+        and front_host != "localhost"
+        and base_host.endswith(f".{front_host}")
+    ):
+        return f".{front_host}"
+    return None
+
+
 def _set_auth_cookies(response: Response, access_token: str, refresh_token: str, csrf_token: str):
+    domain = _cookie_domain()
     response.set_cookie(
         key="access_token",
         value=access_token,
         httponly=True,
         samesite="lax",
         secure=False,
+        domain=domain,
         max_age=settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60,
     )
     response.set_cookie(
@@ -100,6 +130,7 @@ def _set_auth_cookies(response: Response, access_token: str, refresh_token: str,
         httponly=True,
         samesite="lax",
         secure=False,
+        domain=domain,
         max_age=settings.REFRESH_TOKEN_EXPIRE_DAYS * 24 * 3600,
     )
     # CSRF cookie must be readable by frontend JS for X-CSRF-Token header
@@ -109,6 +140,7 @@ def _set_auth_cookies(response: Response, access_token: str, refresh_token: str,
         httponly=False,
         samesite="lax",
         secure=False,
+        domain=domain,
         max_age=settings.REFRESH_TOKEN_EXPIRE_DAYS * 24 * 3600,
     )
 
@@ -122,13 +154,17 @@ async def google_callback_get(
     target_path = "/"
     if state:
         try:
-            target_path = urllib.parse.unquote(state)
+            unquoted = urllib.parse.unquote(state)
+            if unquoted.startswith("/") and not unquoted.startswith("//"):
+                target_path = unquoted
         except Exception:
             target_path = "/"
 
     user = None
     if db is not None:
-        user = await db.users.find_one({"google_sub": user_info["google_sub"]})
+        user = await db.users.find_one({
+            "$or": [{"google_sub": user_info["google_sub"]}, {"email": user_info["email"]}]
+        })
         if not user:
             user_id = str(uuid.uuid4())
             doc = {
@@ -139,6 +175,11 @@ async def google_callback_get(
             }
             await db.users.insert_one(doc)
             user = doc
+        elif not user.get("google_sub") and user_info.get("google_sub"):
+            await db.users.update_one(
+                {"user_id": user["user_id"]},
+                {"$set": {"google_sub": user_info["google_sub"]}}
+            )
     else:
         user = {"user_id": "mock-dev-id", **user_info, "onboarding_complete": False}
 
@@ -156,7 +197,9 @@ async def google_callback_post(req: GoogleLoginRequest, response: Response, db=D
     user_info = await _exchange_or_mock_google_user(req.code)
     user = None
     if db is not None:
-        user = await db.users.find_one({"google_sub": user_info["google_sub"]})
+        user = await db.users.find_one({
+            "$or": [{"google_sub": user_info["google_sub"]}, {"email": user_info["email"]}]
+        })
         if not user:
             user_id = str(uuid.uuid4())
             doc = {
@@ -167,6 +210,11 @@ async def google_callback_post(req: GoogleLoginRequest, response: Response, db=D
             }
             await db.users.insert_one(doc)
             user = doc
+        elif not user.get("google_sub") and user_info.get("google_sub"):
+            await db.users.update_one(
+                {"user_id": user["user_id"]},
+                {"$set": {"google_sub": user_info["google_sub"]}}
+            )
     else:
         user = {"user_id": "mock-dev-id", **user_info, "onboarding_complete": False}
 
@@ -215,9 +263,10 @@ async def get_me(user_id: str = Depends(get_current_user), db=Depends(get_db)):
 
 @router.post("/logout")
 async def logout(response: Response):
-    response.delete_cookie(key="access_token", path="/")
-    response.delete_cookie(key="refresh_token", path="/")
-    response.delete_cookie(key="csrf_token", path="/")
+    domain = _cookie_domain()
+    response.delete_cookie(key="access_token", path="/", domain=domain)
+    response.delete_cookie(key="refresh_token", path="/", domain=domain)
+    response.delete_cookie(key="csrf_token", path="/", domain=domain)
     return {"status": "logged_out"}
 
 @router.post("/refresh")
