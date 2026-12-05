@@ -75,10 +75,16 @@ class HistoryService:
     async def get_recent_history(self, user_id: str, limit: int = 50) -> List[Dict[str, Any]]:
         if self.db is None:
             return []
-        cursor = self.db.listening_history.find(
-            {"user_id": user_id},
-            {"_id": 0}
-        ).sort("played_at", -1).limit(limit)
+        # One entry per track, most recent play wins; limit applies to unique tracks.
+        cursor = self.db.listening_history.aggregate([
+            {"$match": {"user_id": user_id}},
+            {"$sort": {"played_at": -1}},
+            {"$group": {"_id": "$track_id", "doc": {"$first": "$$ROOT"}}},
+            {"$replaceRoot": {"newRoot": "$doc"}},
+            {"$sort": {"played_at": -1}},
+            {"$limit": limit},
+            {"$project": {"_id": 0}},
+        ])
         docs = await cursor.to_list(length=limit)
         if self.audio_db is not None and docs:
             track_ids = [d["track_id"] for d in docs if "track_id" in d]

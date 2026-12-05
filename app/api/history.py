@@ -27,8 +27,8 @@ async def record_play(event: PlayEventRequest, user_id: str = Depends(get_curren
     return {"status": "recorded", "event": doc}
 
 @router.get("/recent")
-async def get_recent_history(user_id: str = Depends(get_current_user), db=Depends(get_db)):
+async def get_recent_history(limit: int = 50, user_id: str = Depends(get_current_user), db=Depends(get_db)):
     service = HistoryService(db)
-    history = await service.get_recent_history(user_id, limit=50)
+    history = await service.get_recent_history(user_id, limit=limit)
     return {"history": history}
 
